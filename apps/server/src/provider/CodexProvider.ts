@@ -1075,6 +1075,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
     const installed = !isCodexAppServerSpawnError(error);
+    const workspaceRoutingTimedOut =
+      error._tag === "CodexAppServerRequestError" &&
+      error.method === "account/read" &&
+      error.message === "workspace routing discovery timed out";
     const version = installed
       ? yield* probeCodexCliVersion({
           binaryPath: codexSettings.binaryPath,
@@ -1092,7 +1096,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       probe: {
         installed,
         version,
-        status: "error",
+        status: workspaceRoutingTimedOut ? "warning" : "error",
         auth: { status: "unknown" },
         message: installed
           ? `Codex app-server provider probe failed: ${error.message}.`

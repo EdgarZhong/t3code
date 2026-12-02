@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -10,9 +11,11 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 
 import {
   applyPreferredCodexDefaultModel,
+  checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
@@ -143,6 +146,34 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     yield* Scope.close(providerScope, Exit.void);
     assert.strictEqual(helpers[3]!.closed, true);
   }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect("only treats the Codex account workspace routing timeout as a warning", () =>
+  Effect.gen(function* () {
+    const settings = {
+      enabled: true,
+      binaryPath: process.execPath,
+      homePath: "",
+      shadowHomePath: "",
+      launchArgs: "",
+      customModels: [],
+    };
+    for (const [method, errorMessage, status] of [
+      ["account/read", "workspace routing discovery timed out", "warning"],
+      ["account/read", "workspace routing discovery unauthorized (401)", "error"],
+      ["model/list", "workspace routing discovery timed out", "error"],
+    ] as const) {
+      const result = yield* checkCodexProviderStatus(
+        settings,
+        () => Effect.fail(new CodexAppServerRequestError({ code: -32603, method, errorMessage })),
+        {},
+      );
+      assert.strictEqual(result.installed, true);
+      assert.strictEqual(result.status, status);
+      assert.strictEqual(result.auth.status, "unknown");
+      assert.include(result.message ?? "", errorMessage);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it("maps current Codex model capability fields", () => {

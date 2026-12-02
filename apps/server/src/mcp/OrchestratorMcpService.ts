@@ -51,6 +51,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type ProviderInstanceId,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -1674,7 +1675,7 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError(threadManagementFailure));
 
-  const resolveTargetRechecking = (
+  const resolveTargetRechecking = Effect.fn("OrchestratorMcpService.resolveTargetRechecking")((
     input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined },
   ) => {
     const instanceId =
@@ -1682,28 +1683,54 @@ const make = Effect.gen(function* () {
       (input.target?.driverKind === undefined
         ? input.parent.thread.modelSelection.instanceId
         : undefined);
-    const resolved = resolveTarget({
-      ...input,
-      providers: withWorkspaceModels(input.providers, input.cwd),
-    });
-    if (instanceId === undefined) return resolved;
+    const resolveWithProviders = (providers: typeof input.providers) =>
+      resolveTarget({ ...input, providers: withWorkspaceModels(providers, input.cwd) });
+    const resolved = resolveWithProviders(input.providers);
+    if (instanceId === undefined && input.target?.driverKind !== "codex") return resolved;
+    const refreshTarget = (id: ProviderInstanceId) =>
+      input.cwd === undefined
+        ? providerRegistry.refreshInstance(id)
+        : providerRegistry.refreshInstance(id).pipe(Effect.andThen(scanWorkspace(id, input.cwd)));
     return resolved.pipe(
       Effect.catchIf(
-        (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
-        () =>
-          (input.cwd === undefined
-            ? providerRegistry.refreshInstance(instanceId)
-            : providerRegistry
-                .refreshInstance(instanceId)
-                .pipe(Effect.andThen(scanWorkspace(instanceId, input.cwd)))
-          ).pipe(
-            Effect.flatMap((providers) =>
-              resolveTarget({ ...input, providers: withWorkspaceModels(providers, input.cwd) }),
-            ),
-          ),
+        (error) =>
+          error.code === "provider_unavailable" ||
+          (instanceId !== undefined && error.code === "model_unavailable"),
+        (error) =>
+          Effect.gen(function* () {
+            if (instanceId !== undefined) {
+              return yield* refreshTarget(instanceId).pipe(Effect.flatMap(resolveWithProviders));
+            }
+            const adapterIds = yield* loadOrchestrationCapableInstanceIds();
+            const candidates = yield* Effect.filter(
+              input.providers.filter(
+                (provider) =>
+                  provider.driver === "codex" &&
+                  adapterIds.has(provider.instanceId) &&
+                  isProviderAvailable(provider) &&
+                  provider.enabled &&
+                  provider.installed &&
+                  provider.status === "error" &&
+                  provider.auth.status === "unknown",
+              ),
+              (provider) =>
+                input.skipProjectEnablementFilter === true
+                  ? Effect.succeed(true)
+                  : threadManagement.isProviderInstanceEnabledForProject({
+                      projectId: input.parent.thread.projectId,
+                      instanceId: provider.instanceId,
+                    }),
+            );
+            if (candidates.length === 0) return yield* error;
+            yield* Effect.forEach(candidates, (provider) => refreshTarget(provider.instanceId), {
+              concurrency: "unbounded",
+              discard: true,
+            });
+            return yield* resolveWithProviders(yield* loadProviders);
+          }),
       ),
     );
-  };
+  });
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;

@@ -2532,18 +2532,46 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
   });
 
-  it.effect.each(["already advertised", "newly advertised", "still unavailable"] as const)(
-    "rechecks a delegated model that is %s",
+  const targetRecheckCases = [
+    "already advertised",
+    "newly advertised",
+    "still unavailable",
+    "recovering by Codex driver",
+    "still unavailable by Codex driver",
+    "Codex is disabled for the project",
+    "Codex is signed out",
+  ] as const;
+
+  it.effect.each(targetRecheckCases)(
+    "rechecks a delegated target when the cached provider or model availability is %s",
     (availability) =>
       Effect.gen(function* () {
-        const museInstanceId = ProviderInstanceId.make("muse");
-        const model = "muse-wonder-1.0";
+        const projectDisabled = availability === "Codex is disabled for the project";
+        const signedOut = availability === "Codex is signed out";
+        const staysUnavailable = availability === "still unavailable by Codex driver";
+        const byCodexDriver =
+          availability === "recovering by Codex driver" ||
+          projectDisabled ||
+          signedOut ||
+          staysUnavailable;
+        const driver = ProviderDriverKind.make(byCodexDriver ? "codex" : "muse");
+        const instanceId = ProviderInstanceId.make(driver);
+        const model = byCodexDriver ? "gpt-6.2-sol" : "muse-wonder-1.0";
         const provider = (advertisedModel: string) =>
           providerSnapshot({
-            instanceId: museInstanceId,
-            driver: ProviderDriverKind.make("muse"),
+            instanceId,
+            driver,
             model: advertisedModel,
           });
+        const initialProvider = provider(
+          byCodexDriver || availability === "already advertised" ? model : "muse-spark-1.3",
+        );
+        const failedProvider = {
+          ...initialProvider,
+          status: "error",
+          auth: { status: signedOut ? "unauthenticated" : "unknown" },
+          message: "Timed out while checking Codex app-server provider status.",
+        } satisfies ServerProvider;
         const commands: Array<unknown> = [];
         const refreshedInstances: Array<ProviderInstanceId> = [];
         const task = {
@@ -2551,7 +2579,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           threadId: parentThreadId,
           origin: "app_owned",
           childThreadId,
-          providerInstanceId: museInstanceId,
+          providerInstanceId: instanceId,
           model,
           status: "running",
           result: null,
@@ -2561,6 +2589,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(!projectDisabled),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2578,16 +2607,22 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
           ServerSettings.layerTest(),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([
-              provider(availability === "already advertised" ? model : "muse-spark-1.3"),
+            getProviders: Effect.sync(() => [
+              byCodexDriver && (refreshedInstances.length === 0 || staysUnavailable)
+                ? failedProvider
+                : initialProvider,
             ]),
             refreshInstance: (instanceId) =>
               Effect.sync(() => {
                 refreshedInstances.push(instanceId);
-                return [provider(availability === "still unavailable" ? "muse-spark-1.3" : model)];
+                return [
+                  staysUnavailable
+                    ? failedProvider
+                    : provider(availability === "still unavailable" ? "muse-spark-1.3" : model),
+                ];
               }),
           }),
-          adapterRegistryLayer([museInstanceId]),
+          adapterRegistryLayer([instanceId]),
           Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -2597,26 +2632,38 @@ describe("OrchestratorMcpService provider resolution", () => {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const delegation = service.delegateTask(scope, {
             task: "Review the change.",
-            target: { providerInstanceId: museInstanceId, model },
+            target: byCodexDriver
+              ? { driverKind: driver, model }
+              : { providerInstanceId: instanceId, model },
             mode: "async",
             clientRequestId: availability,
           });
-          if (availability === "still unavailable") {
+          if (
+            availability === "still unavailable" ||
+            staysUnavailable ||
+            projectDisabled ||
+            signedOut
+          ) {
             const error = yield* delegation.pipe(Effect.flip);
-            assert.equal(error.code, "model_unavailable");
+            assert.equal(
+              error.code,
+              availability === "still unavailable" ? "model_unavailable" : "provider_unavailable",
+            );
             assert.deepEqual(commands, []);
           } else {
             const result = yield* delegation;
             assert.equal(result.model, model);
             assert.equal(commands.length, 1);
             assert.deepEqual((commands[0] as { modelSelection: unknown }).modelSelection, {
-              instanceId: museInstanceId,
+              instanceId,
               model,
             });
           }
           assert.deepEqual(
             refreshedInstances,
-            availability === "already advertised" ? [] : [museInstanceId],
+            availability === "already advertised" || projectDisabled || signedOut
+              ? []
+              : [instanceId],
           );
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
       }),
