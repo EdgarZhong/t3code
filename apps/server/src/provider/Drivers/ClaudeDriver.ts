@@ -323,6 +323,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.map(stampIdentity),
         ),
       checkProvider,
+      recoverWhen: (snapshot) =>
+        snapshot.auth.status !== "unauthenticated" &&
+        (snapshot.status === "error" || snapshot.status === "warning"),
       invalidateUsageCache: Cache.invalidateAll(capabilitiesProbeCache),
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
@@ -109,6 +110,7 @@ describe("watchAntigravityPromptOutcome", () => {
       const sessionId = "e6aba774-5472-4277-b6ee-27b2e05570a7";
       const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
       yield* fs.makeDirectory(conversations, { recursive: true });
+      const recoveryRequests = yield* Ref.make(0);
       let nextIndex = 0;
       const appendSteps = (steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
         const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
@@ -128,7 +130,11 @@ describe("watchAntigravityPromptOutcome", () => {
         options?: { readonly retired?: boolean },
       ) =>
         Effect.gen(function* () {
-          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const check = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+            Ref.update(recoveryRequests, (count) => count + 1),
+          );
           appendSteps(steps);
           return yield* check(result, options);
         });
@@ -142,6 +148,19 @@ describe("watchAntigravityPromptOutcome", () => {
           [PLANNER_RESPONSE, reply],
         ]),
       );
+      assert.deepInclude(
+        (yield* turn([
+          [USER_INPUT, input],
+          [
+            ERROR_MESSAGE,
+            errorPayload(
+              "There was a network issue connecting to the server, please try again. request failed: EOF",
+            ),
+          ],
+        ]))?.failure,
+        { class: "transport_error", retryable: true },
+      );
+      assert.strictEqual(yield* Ref.get(recoveryRequests), 1);
       assert.deepEqual(
         yield* turn([
           [USER_INPUT, input],

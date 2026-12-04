@@ -2282,6 +2282,13 @@ export const layer: Layer.Layer<
           runId: input.run.id,
           runOrdinal: input.run.ordinal,
           providerTurnOrdinal: input.providerTurnOrdinal,
+          ...(input.shouldStartProviderTurn === undefined
+            ? {}
+            : {
+                shouldStartProviderTurn: input
+                  .shouldStartProviderTurn()
+                  .pipe(Effect.orElseSucceed(() => false)),
+              }),
           ...(input.nativeThreadHasTurns === undefined
             ? {}
             : { nativeThreadHasTurns: input.nativeThreadHasTurns }),

@@ -301,14 +301,6 @@ describe("Antigravity code sign-in", () => {
 describe("Antigravity sign-in errors", () => {
   it("recognizes native auth-required errors and the blocked-login transport error", () => {
     expect(isAntigravitySignInRequiredError(AcpErrors.AcpRequestError.authRequired())).toBe(true);
-    // The 1.5 CLI's `authenticate` answer when it has no sign-in and no display to open a browser on.
-    expect(
-      isAntigravitySignInRequiredError(
-        AcpErrors.AcpRequestError.internalError(
-          "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key.",
-        ),
-      ),
-    ).toBe(true);
     expect(
       isAntigravitySignInRequiredError(
         new AcpErrors.AcpTransportError({
@@ -321,6 +313,9 @@ describe("Antigravity sign-in errors", () => {
 
   it("does not treat other failures or arbitrary text as missing authentication", () => {
     const otherErrors = [
+      AcpErrors.AcpRequestError.internalError(
+        "No browser is available here (this is a remote (SSH) session, so the browser's sign-in redirect can't reach this machine). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key.",
+      ),
       new AcpErrors.AcpTransportError({ detail: "The process stopped.", cause: undefined }),
       AcpErrors.AcpRequestError.internalError(ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE),
       new Error(ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE),

@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -54,7 +55,10 @@ import {
   makeAntigravityUserInputResponse,
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
-import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import {
+  isAntigravityHeadlessAuthError,
+  isAntigravitySignInRequiredError,
+} from "../../provider/antigravityAuthSupport.ts";
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
@@ -106,6 +110,10 @@ export interface AntigravityAdapterV2Options {
     session?: { readonly resumed: boolean },
   ) => Effect.Effect<void>;
   readonly onSessionEvent?: AcpAdapterV2Flavor["onSessionEvent"];
+  readonly onConnectivityFailure?: Effect.Effect<void>;
+  readonly awaitSessionStartupRecovery?: AcpAdapterV2Flavor["awaitSessionStartupRecovery"];
+  readonly onModelSelectionRejected?: AcpAdapterV2Flavor["onModelSelectionRejected"];
+  readonly awaitModelSelectionRecovery?: AcpAdapterV2Flavor["awaitModelSelectionRecovery"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
@@ -149,10 +157,17 @@ interface AntigravityFlavorServices {
   readonly host: ProviderHost.ProviderHost["Service"];
 }
 
+const isInputStreamEnded = Schema.is(EffectAcpErrors.AcpInputStreamEndedError);
+const isTransportError = Schema.is(EffectAcpErrors.AcpTransportError);
+
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
+  const isTransportFailure = (cause: unknown) =>
+    isInputStreamEnded(cause) || (isTransportError(cause) && cause.operation !== undefined);
+  const reportTransportFailure = (cause: EffectAcpErrors.AcpError) =>
+    isTransportFailure(cause) ? (options.onConnectivityFailure ?? Effect.void) : Effect.void;
   const antigravityClientFileRoots = (cwd: string | null) =>
     cwd === null ? [options.host.paths.attachmentsDir] : [cwd, options.host.paths.attachmentsDir];
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
@@ -198,7 +213,10 @@ export function makeAntigravityAcpAdapterFlavor(
             ),
           ),
         prompt: (payload, promptOptions) =>
-          Effect.sync(reads.reset).pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
+          Effect.sync(reads.reset).pipe(
+            Effect.andThen(runtime.prompt(payload, promptOptions)),
+            Effect.tapError(reportTransportFailure),
+          ),
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) => {
@@ -208,6 +226,7 @@ export function makeAntigravityAcpAdapterFlavor(
         },
         start: () =>
           runtime.start().pipe(
+            Effect.tapError(reportTransportFailure),
             Effect.tap(
               (started) =>
                 options.onSessionStarted?.(started, input.cwd, {
@@ -268,6 +287,12 @@ export function makeAntigravityAcpAdapterFlavor(
     // `agy acp` reads a prompt sent mid-turn as a steer; cancel-and-restart killed its subagents.
     steersWithPrompt: antigravitySteersWithPrompt,
     ...(options.onSessionEvent === undefined ? {} : { onSessionEvent: options.onSessionEvent }),
+    ...(options.onModelSelectionRejected === undefined
+      ? {}
+      : { onModelSelectionRejected: options.onModelSelectionRejected }),
+    ...(options.awaitModelSelectionRecovery === undefined
+      ? {}
+      : { awaitModelSelectionRecovery: options.awaitModelSelectionRecovery }),
     applyModelSelection: Effect.fn("AntigravityAdapterV2.applyModelSelection")(function* ({
       runtime,
       modelSelection,
@@ -308,6 +333,11 @@ export function makeAntigravityAcpAdapterFlavor(
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
     requiresSignIn: isAntigravitySignInRequiredError,
+    isRetryableSessionStartupError: (cause) =>
+      isAntigravityHeadlessAuthError(cause) || isTransportFailure(cause),
+    ...(options.awaitSessionStartupRecovery === undefined
+      ? {}
+      : { awaitSessionStartupRecovery: options.awaitSessionStartupRecovery }),
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
@@ -317,7 +347,11 @@ export function makeAntigravityAcpAdapterFlavor(
       ? {}
       : {
           watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
+            watchAntigravityPromptOutcome(
+              profileDirectory,
+              sessionId,
+              options.onConnectivityFailure,
+            ),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,

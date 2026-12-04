@@ -193,6 +193,7 @@ export interface OrchestrationEffectV2 {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
+  /** Failure from the latest attempt, kept while the next attempt runs. */
   readonly lastError: string | null;
 }
 
@@ -595,8 +596,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               status = 'running',
               attempt_count = attempt_count + 1,
               lease_owner = ${workerId},
-              updated_at = ${nowIso},
-              last_error = NULL
+              updated_at = ${nowIso}
             WHERE effect_id = (
               SELECT candidate.effect_id
               FROM orchestration_v2_effect_outbox AS candidate

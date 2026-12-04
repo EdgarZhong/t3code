@@ -4,6 +4,7 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -43,7 +44,10 @@ function withUsageLimits(
   return usageLimits ? { ...rest, usageLimits } : rest;
 }
 
-const FAILED_CHECK_RECHECK_DELAY = "30 seconds";
+const providerRecoveryDelays = [5_000, 10_000, 20_000];
+
+export const providerRecoveryDelay = (attempt: number): number =>
+  providerRecoveryDelays[attempt] ?? 30_000;
 
 /**
  * True inside a `checkProvider` whose failure over a ready provider is discarded for a recheck.
@@ -72,6 +76,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   }) => Effect.Effect<void>;
   readonly refreshInterval?: Duration.Input;
   readonly refreshOnInterval?: boolean | ((snapshot: ServerProvider) => boolean);
+  readonly recoverWhen?: (snapshot: ServerProvider) => boolean;
   readonly checkProviderOnSettingsChange?: (previous: Settings, next: Settings) => boolean;
 }): Effect.fn.Return<
   ManagedServerProvider,
@@ -95,6 +100,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   });
   const settingsRef = yield* Ref.make(initialSettings);
   const recheckPendingRef = yield* Ref.make(false);
+  const refreshIntervalChanges = yield* Queue.sliding<void>(1);
+  const needsRecovery = (state: ProviderSnapshotState) =>
+    state.checked && state.snapshot.enabled && input.recoverWhen?.(state.snapshot) === true;
   const enrichmentFiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
   const scope = yield* Effect.scope;
 
@@ -202,55 +210,59 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         return snapshot;
       }
     }
-    const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
-      snapshotStateRef,
-      (state) => {
-        const generation = input.enrichSnapshot
-          ? state.enrichmentGeneration + 1
-          : state.enrichmentGeneration;
-        // Failed reads retain limits only for the same account and original workspace.
-        const previous = state.snapshot.auth;
-        const differs = (a: string | undefined, b: string | undefined) =>
-          a !== undefined && b !== undefined && a !== b;
-        const switchedAccount =
-          differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
-          (probedSnapshot.auth.workspaceId !== undefined &&
-            probedSnapshot.auth.workspaceId !== previous.workspaceId);
-        const usageLimits = switchedAccount
-          ? probedSnapshot.usageLimits
-          : probedSnapshot.usageLimits === undefined &&
-              state.snapshot.usageLimits !== usageBeforeProbe
-            ? state.snapshot.usageLimits
-            : resolveUsageLimitsAfterProbe({
-                published: state.snapshot.usageLimits,
-                probed: probedSnapshot.usageLimits,
-              });
-        const workspaceId =
-          usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
-        const usageAuthLabel =
-          !switchedAccount && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
-            ? state.usageAuthLabel
-            : undefined;
-        const labeledProbe =
-          usageAuthLabel === undefined
-            ? probedSnapshot
-            : {
-                ...probedSnapshot,
-                auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
-              };
-        const snapshot = withUsageLimits(
-          workspaceId && !probedSnapshot.auth.workspaceId
-            ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
-            : labeledProbe,
-          usageLimits,
-        );
-        return [
-          { snapshot, generation },
-          { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
-        ] as const;
-      },
-    );
+    const {
+      snapshot: nextSnapshot,
+      generation: nextGeneration,
+      recoveryChanged,
+    } = yield* Ref.modify(snapshotStateRef, (state) => {
+      const generation = input.enrichSnapshot
+        ? state.enrichmentGeneration + 1
+        : state.enrichmentGeneration;
+      // Failed reads retain limits only for the same account and original workspace.
+      const previous = state.snapshot.auth;
+      const differs = (a: string | undefined, b: string | undefined) =>
+        a !== undefined && b !== undefined && a !== b;
+      const switchedAccount =
+        differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
+        (probedSnapshot.auth.workspaceId !== undefined &&
+          probedSnapshot.auth.workspaceId !== previous.workspaceId);
+      const usageLimits = switchedAccount
+        ? probedSnapshot.usageLimits
+        : probedSnapshot.usageLimits === undefined &&
+            state.snapshot.usageLimits !== usageBeforeProbe
+          ? state.snapshot.usageLimits
+          : resolveUsageLimitsAfterProbe({
+              published: state.snapshot.usageLimits,
+              probed: probedSnapshot.usageLimits,
+            });
+      const workspaceId =
+        usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
+      const usageAuthLabel =
+        !switchedAccount && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
+          ? state.usageAuthLabel
+          : undefined;
+      const labeledProbe =
+        usageAuthLabel === undefined
+          ? probedSnapshot
+          : {
+              ...probedSnapshot,
+              auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
+            };
+      const snapshot = withUsageLimits(
+        workspaceId && !probedSnapshot.auth.workspaceId
+          ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
+          : labeledProbe,
+        usageLimits,
+      );
+      const next = { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true };
+      return [
+        { snapshot, generation, recoveryChanged: needsRecovery(state) !== needsRecovery(next) },
+        next,
+      ] as const;
+    });
+    yield* Ref.set(recheckPendingRef, false);
     yield* Ref.set(settingsRef, nextSettings);
+    if (recoveryChanged) yield* Queue.offer(refreshIntervalChanges, undefined);
     yield* PubSub.publish(changesPubSub, nextSnapshot);
     yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
     return nextSnapshot;
@@ -397,7 +409,6 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
         );
 
-  const refreshIntervalChanges = yield* Queue.sliding<void>(1);
   if (input.refreshInterval === undefined) {
     const serverSettingsChanges = yield* host.settings.subscribe;
     yield* serverSettingsChanges.pipe(
@@ -407,7 +418,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         ),
       ),
       Stream.changes,
-      Stream.runForEach(() => Queue.offer(refreshIntervalChanges, undefined).pipe(Effect.asVoid)),
+      Stream.runForEach(() =>
+        Effect.gen(function* () {
+          if (
+            !needsRecovery(yield* Ref.get(snapshotStateRef)) &&
+            !(input.recoverWhen && (yield* Ref.get(recheckPendingRef)))
+          ) {
+            yield* Queue.offer(refreshIntervalChanges, undefined);
+          }
+        }),
+      ),
       Effect.forkScoped,
     );
   }
@@ -418,32 +438,69 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     Effect.asVoid(applySnapshot(nextSettings)).pipe(Effect.ignoreCause({ log: true })),
   ).pipe(Effect.forkScoped);
 
+  let recoveryStartedAt: number | undefined;
+  let recoveryAttempt = 0;
   yield* Effect.forever(
-    Effect.all([getRefreshInterval, Ref.getAndSet(recheckPendingRef, false)]).pipe(
-      Effect.flatMap(([configuredInterval, recheckPending]) => {
-        const refreshInterval = recheckPending ? FAILED_CHECK_RECHECK_DELAY : configuredInterval;
-        // @effect-diagnostics-next-line raceFirstWithSleepToTimeout:off - races the interval against a settings-change signal, not a timeout
-        return Effect.raceFirst(
-          Effect.sleep(
-            Duration.toMillis(Duration.fromInputUnsafe(refreshInterval)) <= 0
-              ? "60 seconds"
-              : refreshInterval,
-          ).pipe(Effect.as(true)),
-          Queue.take(refreshIntervalChanges).pipe(Effect.as(false)),
-        ).pipe(
-          Effect.flatMap((intervalElapsed) =>
-            intervalElapsed && Duration.toMillis(Duration.fromInputUnsafe(refreshInterval)) > 0
-              ? shouldRefreshOnInterval.pipe(
-                  Effect.flatMap((shouldRefresh) =>
-                    shouldRefresh
-                      ? refreshSemaphore.withPermits(1)(refreshOnInterval(!recheckPending))
-                      : Effect.void,
-                  ),
+    Effect.all([getRefreshInterval, Ref.get(recheckPendingRef), Ref.get(snapshotStateRef)]).pipe(
+      Effect.flatMap(
+        Effect.fnUntraced(function* ([configuredInterval, recheckPending, state]) {
+          const recovering =
+            needsRecovery(state) || (recheckPending && input.recoverWhen !== undefined);
+          if (!recovering) {
+            recoveryStartedAt = undefined;
+            recoveryAttempt = 0;
+          }
+          const refreshInterval =
+            recovering && recoveryStartedAt !== undefined
+              ? Math.max(
+                  1,
+                  providerRecoveryDelay(recoveryAttempt) -
+                    ((yield* Clock.currentTimeMillis) - recoveryStartedAt),
                 )
-              : Effect.void,
-          ),
-        );
-      }),
+              : recovering || recheckPending
+                ? providerRecoveryDelay(recoveryAttempt)
+                : configuredInterval;
+          // @effect-diagnostics-next-line raceFirstWithSleepToTimeout:off - races the interval against a settings-change signal, not a timeout
+          yield* Effect.raceFirst(
+            Effect.sleep(
+              Duration.toMillis(Duration.fromInputUnsafe(refreshInterval)) <= 0
+                ? "60 seconds"
+                : refreshInterval,
+            ).pipe(Effect.as(true)),
+            Queue.take(refreshIntervalChanges).pipe(Effect.as(false)),
+          ).pipe(
+            Effect.flatMap((intervalElapsed) => {
+              if (
+                !intervalElapsed ||
+                Duration.toMillis(Duration.fromInputUnsafe(refreshInterval)) <= 0
+              ) {
+                return Effect.void;
+              }
+              if (recovering) {
+                return refreshSemaphore.withPermits(1)(
+                  Effect.gen(function* () {
+                    const latest = yield* Ref.get(snapshotStateRef);
+                    if (
+                      latest.snapshot.enabled &&
+                      (needsRecovery(latest) || (yield* Ref.get(recheckPendingRef)))
+                    ) {
+                      recoveryStartedAt = yield* Clock.currentTimeMillis;
+                      recoveryAttempt += 1;
+                      yield* applySnapshotBase(yield* input.getSettings, { forceRefresh: true });
+                    }
+                  }),
+                );
+              }
+              return Effect.gen(function* () {
+                if (recheckPending) yield* Ref.set(recheckPendingRef, false);
+                if (yield* shouldRefreshOnInterval) {
+                  yield* refreshSemaphore.withPermits(1)(refreshOnInterval(!recheckPending));
+                }
+              });
+            }),
+          );
+        }),
+      ),
       Effect.ignoreCause({ log: true }),
     ),
   ).pipe(Effect.forkScoped);

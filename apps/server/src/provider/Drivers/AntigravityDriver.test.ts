@@ -18,13 +18,17 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
@@ -96,10 +100,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     name: string,
     options: {
       readonly loginRequired?: boolean;
+      readonly authRefreshFails?: boolean;
       /** `data` of the agent's "Internal error" response to `session/new`. */
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
       readonly agentVersion?: string;
+      readonly omitModelOptions?: boolean;
+      readonly sessionId?: string;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -114,6 +121,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
+        ...(options.authRefreshFails ? ["export T3_ACP_ANTIGRAVITY_AUTH_REFRESH_FAILS=1"] : []),
         ...(options.newSessionErrorData === undefined
           ? []
           : [
@@ -122,6 +130,10 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         ...(options.initialMode === undefined
           ? []
           : [`export T3_ACP_INITIAL_MODE=${shellQuote(options.initialMode)}`]),
+        ...(options.omitModelOptions ? ["export T3_ACP_OMIT_MODEL_OPTIONS=1"] : []),
+        ...(options.sessionId === undefined
+          ? []
+          : [`export T3_ACP_MOCK_SESSION_ID=${shellQuote(options.sessionId)}`]),
         `export T3_ACP_AGENT_VERSION=${shellQuote(options.agentVersion ?? "1.5.12")}`,
         `exec ${shellQuote(nodePath)} ${shellQuote(mockAgentPath)} "$@"`,
         "",
@@ -144,7 +156,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     selected: AntigravityInstallation.AntigravityExecutable;
     failResolution: boolean;
     beforeAcquire: Effect.Effect<void>;
-  } = { selected: first, failResolution: false, beforeAcquire: Effect.void };
+    afterRelease: (version: string | null) => Effect.Effect<void>;
+  } = {
+    selected: first,
+    failResolution: false,
+    beforeAcquire: Effect.void,
+    afterRelease: () => Effect.void,
+  };
   const acquisitions: Array<{ binaryPath: string | undefined; path: string | undefined }> = [];
   const releases: Array<string | null> = [];
   const launches: Array<{
@@ -195,7 +213,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             releases.push(selected.version);
-          }),
+          }).pipe(Effect.andThen(Effect.suspend(() => controls.afterRelease(selected.version)))),
         );
         return selected;
       }),
@@ -313,6 +331,201 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  for (const { name, keepTurn, authOutage } of [
+    {
+      name: "waits for a recovered model catalog and sends the original turn exactly once",
+      keepTurn: true,
+      authOutage: false,
+    },
+    {
+      name: "never sends the turn after Stop during model recovery",
+      keepTurn: false,
+      authOutage: false,
+    },
+    {
+      name: "keeps retrying a headless OAuth refresh failure and sends the original turn once",
+      keepTurn: true,
+      authOutage: true,
+    },
+  ]) {
+    it.effect.skipIf(windowsHost)(name, () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.refresh();
+        const initialModels = (yield* h.instance.snapshot.getSnapshot).models;
+        const offline = yield* h.makeExecutable("offline", {
+          omitModelOptions: true,
+          sessionId: "mock-session-after-handoff",
+        });
+        const scanFailure = authOutage
+          ? yield* h.makeExecutable("network failure during OAuth refresh", {
+              authRefreshFails: true,
+            })
+          : offline;
+        const threadId = ThreadId.make("thread-antigravity-recovery");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: h.profileDirectory,
+        });
+        const defaultSelection = {
+          instanceId: h.instance.instanceId,
+          model: ANTIGRAVITY_DEFAULT_MODEL,
+        };
+        const modelSelection = { ...defaultSelection, model: "gemini-test-low" };
+        const session = yield* h.instance.orchestrationAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-recovery"),
+          modelSelection: defaultSelection,
+          runtimePolicy,
+        });
+        const previousThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: defaultSelection,
+          runtimePolicy,
+        });
+        h.controls.selected = offline;
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          existingProviderThread: previousThread,
+          forceNewNativeThread: true,
+        });
+        expect(providerThread.nativeThreadRef?.nativeId).toBe("mock-session-after-handoff");
+        expect((yield* h.instance.snapshot.getSnapshot).models).toEqual(initialModels);
+        h.controls.selected = scanFailure;
+        if (authOutage) {
+          const error = yield* h.instance.orchestrationAdapter
+            .openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-antigravity-reopen"),
+              initialNativeThreadId: "mock-session-after-handoff",
+              modelSelection: defaultSelection,
+              runtimePolicy,
+            })
+            .pipe(Effect.scoped, Effect.flip);
+          expect(error).toMatchObject({
+            _tag: "ProviderAdapterOpenSessionError",
+            retryableBeforePrompt: true,
+          });
+          expect((yield* h.instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+        }
+        const now = yield* DateTime.now;
+        const isCurrent = yield* Ref.make(true);
+        const send = (ordinal: number) =>
+          session.startTurn({
+            appThread: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: ProjectId.make("project-antigravity-recovery"),
+              title: "Antigravity recovery",
+              providerInstanceId: h.instance.instanceId,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: threadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId,
+            runId: RunId.make(`run-recovery-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt-recovery-${ordinal}`),
+            rootNodeId: NodeId.make(`node-recovery-${ordinal}`),
+            providerThread,
+            shouldStartProviderTurn: Ref.get(isCurrent),
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`message-recovery-${ordinal}`),
+              text: "Say ok.",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+        const agentLaunches = () =>
+          h.launches.filter((launch) => launch.tempDirectory !== undefined);
+        const launchesBeforeScans = agentLaunches().length;
+        const turn = yield* send(1).pipe(Effect.forkScoped);
+        const failedScanDelays = authOutage ? [5_000, 10_000, 20_000, 30_000] : [5_000];
+        for (const [index, delay] of failedScanDelays.entries()) {
+          const failed = yield* Deferred.make<void>();
+          h.controls.afterRelease = (version) =>
+            version === scanFailure.version ? Deferred.succeed(failed, undefined) : Effect.void;
+          yield* TestClock.adjust(delay - 1);
+          expect(agentLaunches()).toHaveLength(launchesBeforeScans + index);
+          yield* TestClock.adjust(1);
+          yield* Deferred.await(failed);
+          expect(agentLaunches()).toHaveLength(launchesBeforeScans + index + 1);
+          expect(agentLaunches().at(-1)?.command).toBe(scanFailure.executablePath);
+          const snapshot = yield* h.instance.snapshot.getSnapshot;
+          expect(snapshot.models).toEqual(initialModels);
+          expect(snapshot.auth.status).toBe("authenticated");
+        }
+        expect((yield* h.readRequests).some((request) => request.method === "session/prompt")).toBe(
+          false,
+        );
+
+        const recovered = yield* Deferred.make<void>();
+        yield* Ref.set(isCurrent, keepTurn);
+        h.controls.afterRelease = (version) =>
+          version === h.second.version ? Deferred.succeed(recovered, undefined) : Effect.void;
+        h.controls.selected = h.second;
+        yield* TestClock.adjust((authOutage ? 30_000 : 10_000) - 1);
+        expect(agentLaunches()).toHaveLength(launchesBeforeScans + failedScanDelays.length);
+        yield* TestClock.adjust(1);
+        yield* Deferred.await(recovered);
+
+        if (!keepTurn) {
+          const stopped = yield* Fiber.join(turn).pipe(Effect.flip);
+          expect(stopped).toMatchObject({ refusedBeforePrompt: true });
+          expect(
+            (yield* h.readRequests).some((request) => request.method === "session/prompt"),
+          ).toBe(false);
+          return;
+        }
+        yield* Fiber.join(turn);
+        const events = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        expect(events.at(-1)).toMatchObject({ type: "turn.terminal", status: "completed" });
+        const launchesAfterTurn = agentLaunches().length;
+        expect(launchesAfterTurn).toBeGreaterThan(launchesBeforeScans + 2);
+        yield* TestClock.adjust("60 seconds");
+        expect(agentLaunches()).toHaveLength(launchesAfterTurn);
+        const prompts = (yield* h.readRequests).filter(
+          (request) => request.method === "session/prompt",
+        );
+        expect(prompts.map((request) => request.params)).toMatchObject([
+          {
+            sessionId: providerThread.nativeThreadRef?.nativeId,
+            prompt: expect.arrayContaining([
+              expect.objectContaining({ type: "text", text: expect.stringContaining("Say ok.") }),
+            ]),
+          },
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  }
+
   it.effect.skipIf(windowsHost)(
     "refreshes the selected executable and limits form capabilities to chat",
     () =>

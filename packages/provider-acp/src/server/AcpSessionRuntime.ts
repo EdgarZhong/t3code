@@ -2519,7 +2519,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       yield* runLoggedRequest(
         "authenticate",
         authenticatePayload,
-        acp.agent.authenticate(authenticatePayload),
+        withStartupTimeout("authenticate", acp.agent.authenticate(authenticatePayload)),
       );
     }
     const { sessionId, sessionSetupResult } = yield* setupSession.pipe(

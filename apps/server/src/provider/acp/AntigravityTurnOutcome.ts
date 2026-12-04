@@ -50,6 +50,7 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
   }),
 );
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
+const NETWORK_ERROR = "There was a network issue connecting to the server, please try again.";
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
@@ -252,6 +253,11 @@ function turnFailure(
       }),
     );
   }
+  if (text.includes(NETWORK_ERROR)) {
+    return reusable(
+      makeProviderFailure({ class: "transport_error", message: NETWORK_ERROR, retryable: true }),
+    );
+  }
   if (apiError === null) {
     return reusable(
       makeProviderFailure({
@@ -287,6 +293,7 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
   sessionId: string,
+  onConnectivityFailure: Effect.Effect<void> = Effect.void,
 ) {
   const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
@@ -349,6 +356,8 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const now = options?.retired === true ? undefined : yield* DateTime.now;
-    return turnFailure(result.stopReason, step, now);
+    const outcome = turnFailure(result.stopReason, step, now);
+    if (outcome?.failure.class === "transport_error") yield* onConnectivityFailure;
+    return outcome;
   });
 });

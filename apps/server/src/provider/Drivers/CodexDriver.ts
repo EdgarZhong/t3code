@@ -298,6 +298,9 @@ export const CodexDriver: ProviderDriver<
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
         ),
       checkProvider,
+      recoverWhen: (snapshot) =>
+        snapshot.auth.status !== "unauthenticated" &&
+        (snapshot.status === "error" || snapshot.status === "warning"),
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>

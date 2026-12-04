@@ -1155,18 +1155,20 @@ function makeLocalCommandHarness(input: {
     updatedAt: now,
     lastError: null,
   };
+  const resumeThread = vi.fn<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>(() =>
+    Effect.fail(
+      input.resumeFailure ??
+        new ProviderAdapter.ProviderAdapterEventStreamError({
+          driver: providerThread.driver,
+          providerSessionId,
+          cause: "native thread is gone",
+        }),
+    ),
+  );
   const resumeFallbackSession = {
     driver: providerThread.driver,
     providerSession,
-    resumeThread: () =>
-      Effect.fail(
-        input.resumeFailure ??
-          new ProviderAdapter.ProviderAdapterEventStreamError({
-            driver: providerThread.driver,
-            providerSessionId,
-            cause: "native thread is gone",
-          }),
-      ),
+    resumeThread,
     ensureThread: fallbackEnsureThread,
   };
   const startTurn = vi.fn((_turn: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.void);
@@ -1370,7 +1372,9 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread: input.runSetup ?? (() => Effect.succeed({ status: "no-script" })),
         }),
@@ -1464,6 +1468,7 @@ function makeLocalCommandHarness(input: {
     resolveRuntimePolicy,
     createWorktree,
     open,
+    resumeThread,
     fallbackEnsureThread,
     writeIfRunCurrent,
     startRootRun,
@@ -1535,6 +1540,142 @@ const enqueueStart = (
     ]);
     return { storedEffect: outbox.get("effect:failed-start").pipe(Effect.map(Option.getOrThrow)) };
   });
+
+const temporarySessionOpenFailure = (instanceId: ProviderInstanceId) =>
+  Effect.fail(
+    new ProviderSessionManager.ProviderSessionOpenError({
+      instanceId,
+      providerSessionId: ProviderSessionId.make("new-provider-session"),
+      cause: new ProviderAdapter.ProviderAdapterOpenSessionError({
+        driver: ProviderDriverKind.make("antigravity"),
+        providerSessionId: ProviderSessionId.make("new-provider-session"),
+        retryableBeforePrompt: true,
+      }),
+    }),
+  );
+
+effectIt.effect(
+  "keeps a provider startup with a transient network failure queued until it recovers",
+  () => {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      nativeGoals: true,
+      goalDriver: "antigravity",
+      previousTurn: { runStatus: "completed", turnStatus: "completed" },
+    });
+    harness.open.mockReturnValueOnce(
+      Effect.fail(
+        new ProviderSessionManager.ProviderSessionOpenError({
+          instanceId: harness.newInstanceId,
+          providerSessionId: ProviderSessionId.make("new-provider-session"),
+          cause: new Error("Provider startup failed"),
+        }),
+      ),
+    );
+    const delays = [5_000, 10_000, 20_000, 30_000, 30_000];
+    for (const _ of delays) {
+      harness.open.mockReturnValueOnce(temporarySessionOpenFailure(harness.newInstanceId));
+    }
+
+    return Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const { storedEffect } = yield* enqueueStart(harness.projection());
+      expect(yield* worker.runOnce()).toBe(true);
+      yield* TestClock.adjust(100);
+      for (const [index, delay] of delays.entries()) {
+        expect(yield* worker.runOnce()).toBe(true);
+        expect(yield* storedEffect).toMatchObject({
+          status: "pending",
+          attemptCount: index + 2,
+        });
+        expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+        expect(harness.startRootRun).not.toHaveBeenCalled();
+        yield* TestClock.adjust(delay - 1);
+        expect(yield* worker.runOnce()).toBe(false);
+        yield* TestClock.adjust(1);
+      }
+      expect(yield* worker.runOnce()).toBe(true);
+      expect(yield* storedEffect).toMatchObject({ status: "succeeded" });
+      expect(harness.startRootRun).toHaveBeenCalledOnce();
+      expect(harness.startRootRun.mock.calls[0]?.[0].message.text).toBe("Continue");
+      expect(harness.projection().turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "system_notice",
+          level: "info",
+          message: "Provider connection recovered.",
+        }),
+      );
+    }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+  },
+);
+
+effectIt.effect("cancels a queued provider session recovery on Stop", () => {
+  const harness = makeLocalCommandHarness({ text: "Continue" });
+  harness.open.mockReturnValueOnce(temporarySessionOpenFailure(harness.newInstanceId));
+
+  return Effect.gen(function* () {
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const { storedEffect } = yield* enqueueStart(harness.projection());
+    expect(yield* worker.runOnce()).toBe(true);
+    expect(yield* storedEffect).toMatchObject({ status: "pending" });
+    harness.interruptRun();
+    const cancelledEffects = yield* outbox.cancelUnsettled({
+      threadId: harness.projection().thread.id,
+      effectTypes: ["provider-turn.start"],
+      reason: "Run was interrupted before its provider turn started.",
+    });
+    yield* outbox.signalCancellations(cancelledEffects);
+    yield* TestClock.adjust("30 seconds");
+
+    expect(yield* worker.runOnce()).toBe(false);
+    expect(yield* storedEffect).toMatchObject({ status: "cancelled" });
+    expect(harness.open).toHaveBeenCalledOnce();
+    expect(harness.startRootRun).not.toHaveBeenCalled();
+    expect(harness.projection().turnItems).toEqual([]);
+  }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+});
+
+effectIt.effect(
+  "retries a transient thread resume failure without replacing the native thread",
+  () => {
+    const failure = new ProviderAdapter.ProviderAdapterResumeThreadError({
+      driver: ProviderDriverKind.make("antigravity"),
+      providerSessionId: ProviderSessionId.make("new-provider-session"),
+      providerThreadId: ProviderThreadId.make("new-provider-thread"),
+      retryableBeforePrompt: true,
+    });
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      nativeGoals: true,
+      goalDriver: "antigravity",
+      previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      resumeFailure: failure,
+    });
+    harness.resumeThread
+      .mockReturnValueOnce(Effect.fail(failure))
+      .mockImplementation(({ providerThread }) => Effect.succeed(providerThread));
+
+    return Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const { storedEffect } = yield* enqueueStart(harness.projection());
+      expect(yield* worker.runOnce()).toBe(true);
+      expect(yield* storedEffect).toMatchObject({ status: "pending" });
+      expect(harness.fallbackEnsureThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      yield* TestClock.adjust("5 seconds");
+
+      expect(yield* worker.runOnce()).toBe(true);
+      expect(yield* storedEffect).toMatchObject({ status: "succeeded" });
+      expect(harness.resumeThread).toHaveBeenCalledTimes(2);
+      expect(harness.fallbackEnsureThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).toHaveBeenCalledOnce();
+      expect(harness.startRootRun.mock.calls[0]?.[0].providerThread.nativeThreadRef?.nativeId).toBe(
+        "existing-native-conversation",
+      );
+    }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+  },
+);
 
 effectIt.effect(
   "settles an exhausted start effect without claiming an external turn stopped",

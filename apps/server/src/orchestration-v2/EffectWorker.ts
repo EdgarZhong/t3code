@@ -1,4 +1,5 @@
 import { CommandId, type RunId } from "@t3tools/contracts";
+import { providerRecoveryDelay } from "@t3tools/provider-core/server/managedProvider";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -46,6 +47,17 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 ) {}
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
+const PROVIDER_SESSION_RECOVERY_PREFIX = "Provider session temporarily unavailable. Retry ";
+
+const providerSessionRecoveryAttempts = (effect: EffectOutbox.OrchestrationEffectV2) =>
+  effect.lastError?.startsWith(PROVIDER_SESSION_RECOVERY_PREFIX)
+    ? Number(effect.lastError.slice(PROVIDER_SESSION_RECOVERY_PREFIX.length)) || 0
+    : 0;
+
+const isRetryableProviderTurnStart = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(ProviderTurnStartService.isRetryableProviderTurnStartError),
+  );
 
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
@@ -124,10 +136,17 @@ export const layerExecutor: Layer.Layer<
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
       willRetry: boolean,
-    ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
+    ) => {
+      const start = providerTurnStart.start({
+        threadId: effect.threadId,
+        runId,
+        willRetry,
+        recoveringProviderSession: providerSessionRecoveryAttempts(effect) > 0,
+      });
+      return start.pipe(
         Effect.catchCauseIf(
-          (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            !willRetry && !Cause.hasInterruptsOnly(cause) && !isRetryableProviderTurnStart(cause),
           (cause) =>
             Effect.logWarning(
               "Last run start attempt failed",
@@ -157,6 +176,7 @@ export const layerExecutor: Layer.Layer<
             ),
         ),
       );
+    };
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
         const willRetry = options?.willRetry ?? false;
@@ -454,8 +474,8 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "provider-turn.restart":
-            return providerTurnControl
+          case "provider-turn.restart": {
+            const prepareRestart = providerTurnControl
               .interruptAndAwaitTerminal({
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
@@ -485,19 +505,24 @@ export const layerExecutor: Layer.Layer<
                         })
                       : Effect.void,
                 ),
-                Effect.andThen(
-                  // Failed interruption or detach must not report the old process stopped.
-                  startRun(effect, effect.request.runId, willRetry),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
               );
+            return (
+              providerSessionRecoveryAttempts(effect) > 0 ? Effect.void : prepareRestart
+            ).pipe(
+              Effect.andThen(
+                // Failed interruption or detach must not report the old process stopped.
+                startRun(effect, effect.request.runId, willRetry),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
           case "runtime-request.respond": {
             const requestId = effect.request.requestId;
             return runtimeRequests
@@ -975,20 +1000,35 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
-          const error = Cause.pretty(exit.cause);
+          const retryableProviderStart =
+            ownsStartingRun(effect.request.type) &&
+            Cause.findErrorOption(exit.cause).pipe(
+              Option.exists(
+                (error) =>
+                  isOrchestrationEffectExecutionError(error) &&
+                  ProviderTurnStartService.isRetryableProviderTurnStartError(error.cause),
+              ),
+            );
+          const recoveryAttempts = providerSessionRecoveryAttempts(effect);
+          const error = retryableProviderStart
+            ? `${PROVIDER_SESSION_RECOVERY_PREFIX}${recoveryAttempts + 1}`
+            : Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
-          yield* Effect.logWarning("Orchestration effect execution failed", {
-            effectId: effect.id,
-            effectType: effect.request.type,
-            attemptCount: effect.attemptCount,
-            nonRetryable,
-            error,
-          });
+          if (!retryableProviderStart || recoveryAttempts === 0) {
+            yield* Effect.logWarning("Orchestration effect execution failed", {
+              effectId: effect.id,
+              effectType: effect.request.type,
+              attemptCount: effect.attemptCount,
+              nonRetryable,
+              error,
+            });
+          }
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
+            : !retryableProviderStart &&
+                effect.attemptCount >= maxAttempts &&
                 (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit.cause))
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
@@ -998,7 +1038,9 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    delayMs: retryableProviderStart
+                      ? providerRecoveryDelay(recoveryAttempts)
+                      : Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

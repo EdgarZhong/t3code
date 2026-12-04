@@ -18,6 +18,7 @@ import { beginAcpMockPrompt } from "./acpMockCancellationState.ts";
 
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 const antigravityProfile = process.env.T3_ACP_ANTIGRAVITY === "1";
+const antigravityAuthRefreshFails = process.env.T3_ACP_ANTIGRAVITY_AUTH_REFRESH_FAILS === "1";
 const antigravityThoughtLevel = process.env.T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL === "1";
 const antigravityResumeThoughtLevel = process.env.T3_ACP_RESUME_THOUGHT_LEVEL;
 // GitHub Copilot CLI advertises URL-shaped session mode ids.
@@ -126,7 +127,7 @@ const permissionOptionIds = {
   allowAlways: "allow-always",
   rejectOnce: "reject-once",
 };
-const sessionId = "mock-session-1";
+const sessionId = process.env.T3_ACP_MOCK_SESSION_ID ?? "mock-session-1";
 
 let currentModeId = antigravityProfile
   ? (process.env.T3_ACP_INITIAL_MODE ?? "default")
@@ -627,6 +628,11 @@ const program = Effect.gen(function* () {
   yield* agent.handleAuthenticate((request) =>
     Effect.gen(function* () {
       if (antigravityProfile) {
+        if (request.methodId === "oauth-personal" && antigravityAuthRefreshFails) {
+          return yield* AcpError.AcpRequestError.internalError(
+            "No browser is available here (this is a remote (SSH) session, so the browser's sign-in redirect can't reach this machine). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key.",
+          );
+        }
         if (
           request.methodId !== "oauth-personal" &&
           !(request.methodId === "gemini-api-key" && geminiApiKey)

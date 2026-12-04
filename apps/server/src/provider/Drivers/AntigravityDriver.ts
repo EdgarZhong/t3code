@@ -15,6 +15,7 @@ import {
 } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -22,8 +23,11 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -43,6 +47,7 @@ import {
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  isAntigravityHeadlessAuthError,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
@@ -72,6 +77,7 @@ import {
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityProvider } from "../AntigravityProvider.ts";
+import { providerRecoveryDelay } from "@t3tools/provider-core/server/managedProvider";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
@@ -571,10 +577,22 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    type CatalogRecovery = Deferred.Deferred<ReadonlySet<string> | undefined>;
+    const recoveryRequests = yield* Queue.dropping<CatalogRecovery>(1);
+    const recoveryPending = yield* Ref.make<CatalogRecovery | null>(null);
+    const requestRecovery = Effect.gen(function* () {
+      const request = yield* Deferred.make<ReadonlySet<string> | undefined>();
+      const pending = yield* Ref.modify(recoveryPending, (current) =>
+        current === null ? [request, request] : [current, current],
+      );
+      if (pending === request) yield* Queue.offer(recoveryRequests, request);
+      return pending;
+    }).pipe(Effect.uninterruptible);
     const provider = yield* makeAntigravityProvider(settings, {
       environment: processEnvironment,
       stampIdentity: classifyModels,
       probe,
+      isRecovering: Ref.get(recoveryPending).pipe(Effect.map((pending) => pending !== null)),
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>
@@ -603,22 +621,48 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
+    const isKnownModel = (model: string) =>
+      provider.snapshot.getSnapshot.pipe(
+        Effect.map((snapshot) =>
+          snapshot.models.some((entry) => entry.slug === model || entry.aliases?.includes(model)),
+        ),
+      );
     const orchestrationAdapter = yield* makeAntigravityAdapterV2({
       instanceId,
       selfInvocation,
       makeRuntime,
       withProcess: authFlow.withProcess,
       defaultModel,
+      onConnectivityFailure: Effect.asVoid(requestRecovery),
+      awaitSessionStartupRecovery: requestRecovery.pipe(
+        Effect.flatMap(Deferred.await),
+        Effect.map((catalog) => catalog !== undefined),
+      ),
+      onModelSelectionRejected: ({ model }) =>
+        isKnownModel(model).pipe(Effect.tap((known) => (known ? requestRecovery : Effect.void))),
+      awaitModelSelectionRecovery: Effect.fnUntraced(function* ({ model }) {
+        const pending = yield* Ref.get(recoveryPending);
+        if (pending === null) return yield* isKnownModel(model);
+        const recovered = yield* Deferred.await(pending);
+        return recovered?.has(model) === true;
+      }),
       supportsNativeGoals: provider.snapshot.getSnapshot.pipe(
         Effect.map(
           (snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true,
         ),
       ),
       profileDirectory,
-      onSessionStarted: (started, cwd, session) =>
-        provider
-          .onSessionStarted(started, cwd, session)
-          .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+      onSessionStarted: Effect.fnUntraced(function* (started, cwd, session) {
+        const snapshot = yield* provider.snapshot.getSnapshot;
+        if (
+          snapshot.models.length > 0 &&
+          antigravityModelOptions(started.sessionSetupResult.configOptions ?? []).length === 0
+        ) {
+          yield* requestRecovery;
+        }
+        yield* provider.onSessionStarted(started, cwd, session);
+        yield* authFlow.onSignedInElsewhere;
+      }),
       onSessionEvent: (event, cwd) => {
         if (event._tag === "ConfigOptionsUpdated") {
           return provider.onConfigOptionsUpdated(event.configOptions);
@@ -646,22 +690,40 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
 
+    const modelRefreshPermit = yield* Semaphore.make(1);
     const refreshModels = Effect.fn("AntigravityDriver.refreshModels")(
-      function* () {
+      function* (requireCatalog: boolean) {
         const processScope = yield* Scope.make();
         yield* Effect.addFinalizer((exit) => Scope.close(processScope, exit));
-        yield* authFlow
+        return yield* authFlow
           .withProcess(
             Scope.close(processScope, Exit.void),
             Effect.gen(function* () {
               const runtime = yield* makeDisposableRuntime({});
               const started = yield* runtime.start();
-              yield* publishCatalog(started, runtime);
+              if (!requireCatalog) {
+                yield* publishCatalog(started, runtime);
+                return;
+              }
+              const choices = antigravityModelOptions(
+                started.sessionSetupResult.configOptions ?? [],
+              );
+              if (choices.length === 0) {
+                return yield* new ProviderDriverError({
+                  driver: DRIVER,
+                  instanceId,
+                  detail: REFRESH_FAILED,
+                });
+              }
+              yield* provider.onSessionStarted(started);
+              yield* authFlow.onSignedInElsewhere;
+              return new Set(choices.map((choice) => choice.value));
             }),
           )
           .pipe(Effect.provideService(Scope.Scope, processScope));
       },
       Effect.scoped,
+      (effect) => modelRefreshPermit.withPermit(effect),
       Effect.timeoutOrElse({
         duration: "90 seconds",
         orElse: () =>
@@ -673,9 +735,16 @@ export const AntigravityDriver: ProviderDriver<
             }),
           ),
       }),
-      Effect.tapError((cause) =>
-        isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
-      ),
+      (effect, requireCatalog) =>
+        effect.pipe(
+          Effect.tapError((cause) =>
+            isAntigravitySignInRequiredError(cause)
+              ? provider.onAuthRequired
+              : !requireCatalog && isAntigravityHeadlessAuthError(cause)
+                ? Effect.asVoid(requestRecovery)
+                : Effect.void,
+          ),
+        ),
       Effect.mapError((cause) =>
         cause._tag === "ProviderDriverError"
           ? cause
@@ -698,6 +767,40 @@ export const AntigravityDriver: ProviderDriver<
             }),
       ),
     );
+
+    const recoverCatalog = Effect.fn("AntigravityDriver.recoverCatalog")(function* () {
+      let elapsed = 0;
+      for (let attempt = 0; ; attempt += 1) {
+        yield* Effect.sleep(Math.max(0, providerRecoveryDelay(attempt) - elapsed));
+        if ((yield* provider.snapshot.getSnapshot).auth.status === "unauthenticated") return;
+        const startedAt = yield* Clock.currentTimeMillis;
+        const recovered = yield* refreshModels(true).pipe(
+          Effect.orElseSucceed(() => undefined),
+          Effect.timeoutOrElse({
+            duration: "30 seconds",
+            orElse: () => Effect.undefined,
+          }),
+        );
+        if (recovered !== undefined) return recovered;
+        elapsed = (yield* Clock.currentTimeMillis) - startedAt;
+      }
+    });
+    yield* Effect.forever(
+      Queue.take(recoveryRequests).pipe(
+        Effect.flatMap((request) =>
+          recoverCatalog().pipe(
+            Effect.onExit((exit) =>
+              Ref.set(recoveryPending, null).pipe(
+                Effect.andThen(
+                  Deferred.succeed(request, Exit.isSuccess(exit) ? exit.value : undefined),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Effect.ignoreCause({ log: true }),
+      ),
+    ).pipe(Effect.forkScoped);
 
     return {
       instanceId,
@@ -727,7 +830,7 @@ export const AntigravityDriver: ProviderDriver<
       orchestrationAdapter,
       textGeneration,
       auth: authFlow.controller,
-      refreshModels,
+      refreshModels: () => refreshModels(false).pipe(Effect.asVoid),
     } satisfies ProviderInstance;
   }),
 };

@@ -222,6 +222,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    recoverWhen: (snapshot) =>
+      snapshot.auth.status !== "unauthenticated" &&
+      (snapshot.status === "error" || snapshot.status === "warning"),
   }).pipe(
     Effect.mapError(
       (cause) =>

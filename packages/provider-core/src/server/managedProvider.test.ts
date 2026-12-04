@@ -461,6 +461,50 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(Layer.mergeAll(layerAlwaysRunTest, TestClock.layer()))),
   );
 
+  it.effect("retries unavailable providers after 5, 10, 20, then 30 seconds until ready", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checkCalls = yield* Ref.make(0);
+        const failedSnapshot: ServerProvider = {
+          ...refreshedSnapshot,
+          status: "error",
+          auth: { status: "unknown" },
+        };
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+            Effect.flatMap((count) =>
+              count === 3
+                ? Effect.sleep("2 seconds").pipe(Effect.as(failedSnapshot))
+                : Effect.succeed(count >= 2 && count < 8 ? failedSnapshot : refreshedSnapshot),
+            ),
+          ),
+          refreshInterval: 0,
+          recoverWhen: (snapshot) => snapshot.status !== "ready",
+        });
+        yield* TestClock.adjust("10 seconds");
+        assert.strictEqual((yield* provider.refresh).status, "error");
+        for (const [index, delay] of [5, 10, 20, 30, 30, 30].entries()) {
+          yield* TestClock.adjust((delay - 1) * 1_000);
+          assert.strictEqual(yield* Ref.get(checkCalls), index + 2);
+          yield* TestClock.adjust("1 second");
+          assert.strictEqual(yield* Ref.get(checkCalls), index + 3);
+        }
+        assert.strictEqual((yield* provider.getSnapshot).status, "ready");
+        yield* TestClock.adjust("2 minutes");
+        assert.strictEqual(yield* Ref.get(checkCalls), 8);
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerProviderHost({ runBackgroundWork: false }), TestClock.layer()),
+      ),
+    ),
+  );
+
   it.effect("reruns the provider check when streamed settings change", () =>
     Effect.scoped(
       Effect.gen(function* () {

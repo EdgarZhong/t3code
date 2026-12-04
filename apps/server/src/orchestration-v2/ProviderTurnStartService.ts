@@ -203,6 +203,24 @@ const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapte
 const isProviderAdapterOpenSessionError = Schema.is(
   ProviderAdapter.ProviderAdapterOpenSessionError,
 );
+const providerAdapterOpenError = (error: unknown) =>
+  Predicate.hasProperty(error, "cause") && isProviderAdapterOpenSessionError(error.cause)
+    ? error.cause
+    : undefined;
+
+const isProviderAdapterThreadLoadError = Schema.is(
+  Schema.Union([
+    ProviderAdapter.ProviderAdapterResumeThreadError,
+    ProviderAdapter.ProviderAdapterEnsureThreadError,
+  ]),
+);
+const isRetryableProviderThreadLoad = (error: unknown) =>
+  isProviderAdapterThreadLoadError(error) && error.retryableBeforePrompt === true;
+
+export const isRetryableProviderTurnStartError = (error: unknown): boolean =>
+  isProviderTurnStartError(error) &&
+  (providerAdapterOpenError(error.cause)?.retryableBeforePrompt === true ||
+    isRetryableProviderThreadLoad(error.cause));
 
 /**
  * Claude refuses these before it reads the prompt: replacing a process running background work,
@@ -316,6 +334,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly recoveringProviderSession?: boolean;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -609,6 +628,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly recoveringProviderSession?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -1101,11 +1121,12 @@ export const layer: Layer.Layer<
       );
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
-        const requiresSignIn =
-          "cause" in failure &&
-          isProviderAdapterOpenSessionError(failure.cause) &&
-          failure.cause.requiresSignIn === true;
-        if (input.willRetry === true && !requiresSignIn) return yield* failure;
+        const openError = providerAdapterOpenError(failure);
+        if (
+          openError?.retryableBeforePrompt === true ||
+          (input.willRetry === true && openError?.requiresSignIn !== true)
+        )
+          return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
@@ -1188,7 +1209,10 @@ export const layer: Layer.Layer<
       ) {
         const loaded = yield* Effect.result(load);
         if (loaded._tag === "Success") return loaded.success;
-        if (input.willRetry === true && !outcomeUnknown(loaded.failure)) {
+        if (
+          isRetryableProviderThreadLoad(loaded.failure) ||
+          (input.willRetry === true && !outcomeUnknown(loaded.failure))
+        ) {
           return yield* loaded.failure;
         }
         yield* settleStartFailure({
@@ -1909,12 +1933,12 @@ export const layer: Layer.Layer<
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-        // Another client is still writing to the native thread, or the provider may have
-        // resumed it without answering. A fresh session would split the conversation.
+        // Preserve the native thread if it is temporarily unreachable or may still be active.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            outcomeUnknown(resumed.failure))
+            outcomeUnknown(resumed.failure) ||
+            isRetryableProviderThreadLoad(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
@@ -2151,6 +2175,9 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: now,
       };
+      const recoveryNoticeId = input.recoveringProviderSession
+        ? idAllocator.derive.runSignalTurnItem({ runId, signal: "provider-session-recovered" })
+        : undefined;
       const events: Array<OrchestrationV2DomainEvent> = [
         {
           id: yield* idAllocator.allocate.event({
@@ -2213,6 +2240,43 @@ export const layer: Layer.Layer<
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
                 payload: recoveryTurnItem,
+              },
+            ]),
+        ...(recoveryNoticeId === undefined
+          ? []
+          : [
+              {
+                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                type: "turn-item.updated" as const,
+                threadId: projection.thread.id,
+                runId,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: recoveryNoticeId,
+                  threadId: projection.thread.id,
+                  runId,
+                  nodeId: rootNode.id,
+                  providerThreadId: providerThread.id,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: yield* turnItemPositions.allocate({
+                    threadId: projection.thread.id,
+                    turnItemId: recoveryNoticeId,
+                    runId,
+                    runOrdinal: run.ordinal,
+                    placement: "run_start",
+                  }),
+                  status: "completed" as const,
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "system_notice" as const,
+                  level: "info" as const,
+                  message: "Provider connection recovered.",
+                },
               },
             ]),
         {

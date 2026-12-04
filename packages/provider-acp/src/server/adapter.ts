@@ -355,6 +355,7 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
 }
 
 const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
+const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const isProviderCompactionUnsupportedError = Schema.is(
   ProviderAdapter.ProviderCompactionUnsupportedError,
 );
@@ -462,6 +463,8 @@ export interface AcpAdapterV2Flavor {
     ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
+  readonly isRetryableSessionStartupError?: (cause: unknown) => boolean;
+  readonly awaitSessionStartupRecovery?: Effect.Effect<boolean>;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
    * so a rewrite can turn the user's text into a native command.
@@ -542,6 +545,9 @@ export interface AcpAdapterV2Flavor {
     readonly startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult;
     readonly modelSelection: ModelSelection;
   }) => Effect.Effect<string | undefined, EffectAcpErrors.AcpError>;
+  /** True when a refused model indicates the runtime should reconnect before the next turn. */
+  readonly onModelSelectionRejected?: (selection: ModelSelection) => Effect.Effect<boolean>;
+  readonly awaitModelSelectionRecovery?: (selection: ModelSelection) => Effect.Effect<boolean>;
   /**
    * Model-selection option ids `applyModelSelection` sets itself under a
    * native id, which the generic option loop then skips (Kiro's
@@ -2418,6 +2424,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ),
           );
   const driver = flavor.driver;
+  const startupRetryFields = (cause: unknown) =>
+    flavor.isRetryableSessionStartupError?.(cause) === true
+      ? { retryableBeforePrompt: true as const }
+      : {};
   const continuationRequests = options.continuationRequests;
 
   const readCapabilities = Effect.gen(function* () {
@@ -3507,10 +3517,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (status !== "running") context.providerRetry = undefined;
         });
 
-        const reportProviderRetry = Effect.fnUntraced(function* (notice: {
-          readonly sessionId: string;
-          readonly failure: OrchestrationV2ProviderFailure;
-        }) {
+        const reportProviderRetry = Effect.fnUntraced(function* (
+          notice: {
+            readonly sessionId: string;
+            readonly failure: OrchestrationV2ProviderFailure;
+          },
+          status: "running" | "completed" = "running",
+        ) {
           const context = yield* Ref.get(activeTurn);
           if (
             context === null ||
@@ -3533,7 +3546,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               previous?.itemOrdinal ??
               (yield* resolveItemOrdinal(context, `terminal-failure:${context.providerTurnId}`)),
           };
-          yield* emitProviderRetry(context, "running");
+          yield* emitProviderRetry(context, status);
         });
 
         const lastCapturedProposedPlan = yield* Ref.make<{
@@ -8935,6 +8948,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 "method" in initialStart.failure ? initialStart.failure.method : undefined;
               if (
                 input.initialNativeThreadId === undefined ||
+                flavor.isRetryableSessionStartupError?.(initialStart.failure) === true ||
                 (failedMethod !== "session/load" && failedMethod !== "session/resume")
               ) {
                 return yield* initialStart.failure;
@@ -9056,7 +9070,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 startResult,
                 modelSelection,
               })
-              .pipe(Effect.mapError(rejectedModel));
+              .pipe(
+                Effect.mapError(rejectedModel),
+                Effect.tapError((error) =>
+                  isAcpModelSelectionError(error) && flavor.onModelSelectionRejected
+                    ? flavor
+                        .onModelSelectionRejected(modelSelection)
+                        .pipe(
+                          Effect.flatMap((restart) =>
+                            restart ? Ref.set(runtimeRestartRequired, true) : Effect.void,
+                          ),
+                        )
+                    : Effect.void,
+                ),
+              );
           } else if (requestedModel.length > 0) {
             // Stored catalog choices can expire; explicitly configured custom IDs
             // are validated by the agent instead.
@@ -10071,6 +10098,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           };
         });
 
+        const discardFailedStartup = Effect.gen(function* () {
+          yield* Ref.set(runtimeRestartRequired, true);
+          if (runtimeScope !== undefined) {
+            yield* Scope.close(runtimeScope, Exit.void);
+            runtimeScope = undefined;
+          }
+        });
+
         const restartRuntimeAfterTeardownIfRequired = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
         ) {
@@ -10404,7 +10439,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         };
 
         const startTurnUnlocked = Effect.fn("AcpAdapterV2.startTurn")(
-          function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
+          function* ({
+            turnInput,
+            recoveredFrom,
+          }: {
+            readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
+            readonly recoveredFrom: ProviderAdapter.ProviderAdapterTurnStartError | undefined;
+          }) {
             yield* awaitRuntimeTeardown();
             const existing = yield* Ref.get(activeTurn);
             if (existing !== null) {
@@ -10455,6 +10496,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* Ref.set(activeSelection, turnInput.modelSelection);
                 yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
               }
+            }
+            if (
+              recoveredFrom !== undefined &&
+              turnInput.shouldStartProviderTurn !== undefined &&
+              !(yield* turnInput.shouldStartProviderTurn)
+            ) {
+              return yield* recoveredFrom;
             }
             // Checked after activation: a loaded session advertises its own commands.
             const compactionSetup = yield* Ref.get(activeSessionSetup);
@@ -10632,6 +10680,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               threadId: turnInput.threadId,
               providerTurn: runningTurn,
             });
+            if (recoveredFrom !== undefined) {
+              yield* reportProviderRetry(
+                {
+                  sessionId: requestedSessionId,
+                  failure: makeProviderFailure({
+                    cause: recoveredFrom.cause,
+                    class: "provider_error",
+                  }),
+                },
+                "completed",
+              );
+            }
             const activeProviderThread: OrchestrationV2ProviderThread = {
               ...turnInput.providerThread,
               providerSessionId: input.providerSessionId,
@@ -10806,20 +10866,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
             ).pipe(Effect.forkIn(sessionScope));
           },
-          (effect, turnInput) =>
+          (effect, { turnInput }) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                    // The prompt is sent from a forked fiber, and its failures settle the turn
-                    // instead of reaching here, so no prompt was sent when this fails.
-                    ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
-                  }),
+              Effect.mapError((cause) =>
+                isProviderAdapterTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                      // The prompt is sent from a forked fiber, and its failures settle the turn
+                      // instead of reaching here, so no prompt was sent when this fails.
+                      ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
+                    }),
               ),
             ),
         );
@@ -10827,7 +10888,45 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const startTurn = Effect.fn("AcpAdapterV2.startTurn.transition")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
         ) {
-          return yield* runtimeTransitionPermit.withPermit(startTurnUnlocked(turnInput));
+          return yield* runtimeTransitionPermit.withPermit(
+            Effect.gen(function* () {
+              let recoveredFrom: ProviderAdapter.ProviderAdapterTurnStartError | undefined;
+              while (true) {
+                const result = yield* Effect.result(
+                  startTurnUnlocked({ turnInput, recoveredFrom }),
+                );
+                if (Result.isSuccess(result)) return result.success;
+                const error = result.failure;
+                const cause = error.cause;
+                const retryStartup =
+                  flavor.isRetryableSessionStartupError?.(cause) === true &&
+                  flavor.awaitSessionStartupRecovery !== undefined;
+                const recoverModel =
+                  recoveredFrom === undefined &&
+                  isAcpModelSelectionError(cause) &&
+                  flavor.awaitModelSelectionRecovery !== undefined &&
+                  (yield* Ref.get(runtimeRestartRequired));
+                const shouldStartTurn = turnInput.shouldStartProviderTurn ?? Effect.succeed(true);
+                if ((!retryStartup && !recoverModel) || !(yield* shouldStartTurn)) {
+                  return yield* error;
+                }
+                if (retryStartup) {
+                  yield* discardFailedStartup;
+                  if (!(yield* flavor.awaitSessionStartupRecovery)) return yield* error;
+                } else if (
+                  !(yield* (
+                    flavor.awaitModelSelectionRecovery?.(turnInput.modelSelection) ??
+                    Effect.succeed(false)
+                  ))
+                ) {
+                  return yield* error;
+                }
+                if (!(yield* shouldStartTurn)) return yield* error;
+                // Both recovery paths failed before the prompt was sent.
+                recoveredFrom = error;
+              }
+            }),
+          );
         });
 
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
@@ -11178,6 +11277,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     new ProviderAdapter.ProviderAdapterEnsureThreadError({
                       driver,
                       threadId: threadInput.threadId,
+                      ...startupRetryFields(cause),
                       cause,
                     }),
                 ),
@@ -11230,7 +11330,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     status: "idle" as const,
                     updatedAt: now,
                   };
-                }),
+                }).pipe(
+                  Effect.tapError((cause) =>
+                    flavor.isRetryableSessionStartupError?.(cause) === true
+                      ? discardFailedStartup
+                      : Effect.void,
+                  ),
+                ),
               );
             },
             (effect, threadInput) =>
@@ -11241,6 +11347,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       driver,
                       providerSessionId: input.providerSessionId,
                       providerThreadId: threadInput.providerThread.id,
+                      ...startupRetryFields(cause),
                       cause,
                     }),
                 ),
@@ -11998,6 +12105,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 driver,
                 providerSessionId: input.providerSessionId,
                 ...(flavor.requiresSignIn?.(cause) === true ? { requiresSignIn: true } : {}),
+                ...startupRetryFields(cause),
                 cause,
               }),
           ),
